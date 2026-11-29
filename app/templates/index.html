@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DrainLab · K8s 节点并发排空演练台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div>
+    <h1>DrainLab <span class="sub">Kubernetes 节点并发排空本地演练</span></h1>
+    <p class="rules">
+      共享驱逐额度 = 有效就绪数 − 最低就绪数；获准驱逐的 Pod 即使尚未退出也立即扣减；
+      替代 Pod 就绪后按 FIFO 重判等待中的驱逐；节点 Pod 全部退出后方可维护。
+    </p>
+  </div>
+  <div class="top-actions">
+    <span id="conn-dot" class="dot" title="轮询状态"></span>
+    <button id="btn-reset" class="btn btn-ghost" type="button">复位演练</button>
+  </div>
+</header>
+
+<main>
+  <section class="apps" id="apps-panel" aria-label="应用与共享驱逐额度"></section>
+
+  <section class="nodes" id="nodes-panel" aria-label="模拟节点"></section>
+
+  <section class="log-panel">
+    <h2>事件日志 <span class="hint">（最新在上）</span></h2>
+    <ul id="event-log"></ul>
+  </section>
+</main>
+
+<div id="toast" class="toast" hidden></div>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

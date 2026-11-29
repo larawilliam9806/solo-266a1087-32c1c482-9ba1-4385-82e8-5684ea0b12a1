@@ -1,0 +1,8 @@
+services:
+  drainlab:
+    build: .
+    image: drainlab:latest
+    container_name: drainlab
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
