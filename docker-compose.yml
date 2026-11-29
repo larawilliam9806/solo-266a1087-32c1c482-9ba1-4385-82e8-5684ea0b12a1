@@ -5,4 +5,12 @@ services:
     container_name: drainlab
     ports:
       - "8000:8000"
+    environment:
+      # 演练状态以 JSON 原子落盘到该目录；挂载命名卷后容器重启/重建不丢现场
+      DRAINLAB_DATA_DIR: /data
+    volumes:
+      - drainlab-data:/data
     restart: unless-stopped
+
+volumes:
+  drainlab-data:

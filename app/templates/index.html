@@ -22,6 +22,26 @@
 </header>
 
 <main>
+  <section class="gate-panel" id="gate-panel" aria-label="写盘闸门">
+    <div class="gate-info">
+      <span id="gate-dot" class="gate-dot running"></span>
+      <div>
+        <h2>写盘闸门 <span class="hint" id="gate-status-text">运行中：动作结果落盘后才返回成功</span></h2>
+        <p class="gate-desc" id="gate-desc">
+          所有动作（排空 / 旧 Pod 退出 / 替代 Pod 就绪 / 复位）都会等待状态落盘成功才返回。
+          暂停后，下一次写盘将挂起，其他标签页仍能查看上一次落盘的状态；
+          可选择继续写入，或模拟写失败——失败时整次操作自动撤销。
+        </p>
+        <p class="gate-meta" id="gate-meta"></p>
+      </div>
+    </div>
+    <div class="gate-actions">
+      <button id="btn-gate-pause" class="btn btn-warn" type="button">暂停下一次写盘</button>
+      <button id="btn-gate-resume" class="btn btn-ready" type="button">继续写入</button>
+      <button id="btn-gate-fail" class="btn btn-exit" type="button">模拟写入失败</button>
+    </div>
+  </section>
+
   <section class="apps" id="apps-panel" aria-label="应用与共享驱逐额度"></section>
 
   <section class="nodes" id="nodes-panel" aria-label="模拟节点"></section>

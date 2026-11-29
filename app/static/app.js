@@ -1,11 +1,10 @@
-/* DrainLab 前端：轮询快照 + 动作按钮，所有裁决均在后端引擎完成。 */
+/* DrainLab 前端：轮询快照 + 动作按钮，所有裁决与落盘均在后端完成。 */
 
 const $ = (sel) => document.querySelector(sel);
 
-const APP_META = {}; // 由快照补充颜色，渲染时直接使用 state.apps
-
 let busy = false;
 let pollTimer = null;
+let lastGateMode = "RUNNING";
 
 async function callApi(path, options = {}) {
   const res = await fetch(path, {
@@ -20,9 +19,12 @@ async function callApi(path, options = {}) {
     throw new Error(`服务异常（HTTP ${res.status}）`);
   }
   if (!res.ok || !body.ok) {
-    throw new Error(body.error || `请求失败（HTTP ${res.status}）`);
+    const err = new Error(body.error || `请求失败（HTTP ${res.status}）`);
+    err.state = body.state;   // 失败响应也带回上一次落盘的状态
+    err.status = res.status;
+    throw err;
   }
-  return body.state;
+  return body;
 }
 
 function toast(message, isError = false) {
@@ -31,19 +33,34 @@ function toast(message, isError = false) {
   el.className = isError ? "toast err" : "toast";
   el.hidden = false;
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => { el.hidden = true; }, 2600);
+  toast._t = setTimeout(() => { el.hidden = true; }, 3200);
 }
 
 async function act(path, label) {
   if (busy) return;
   busy = true;
   try {
-    const state = await callApi(path);
-    render(state);
+    const body = await callApi(path);
+    render(body.state);
   } catch (err) {
-    toast(`${label}失败：${err.message}`, true);
+    if (err.state) render(err.state);  // 写失败已回滚：立即显示操作前状态
+    if (err.status === 500) {
+      toast(`${label}未生效：${err.message}（所有影响已撤销，可重试）`, true);
+    } else {
+      toast(`${label}失败：${err.message}`, true);
+    }
   } finally {
     busy = false;
+  }
+}
+
+async function gateAct(path, label) {
+  try {
+    const body = await callApi(path);
+    if (body.state) render(body.state);
+    if (body.gate) renderGate(body.gate, body.state?.meta);
+  } catch (err) {
+    toast(`${label}失败：${err.message}`, true);
   }
 }
 
@@ -51,6 +68,47 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
   }[c]));
+}
+
+/* ---------------- 写盘闸门 ---------------- */
+function renderGate(gate, meta) {
+  const dot = $("#gate-dot");
+  const text = $("#gate-status-text");
+  const desc = $("#gate-desc");
+  const metaEl = $("#gate-meta");
+  const panel = $("#gate-panel");
+
+  dot.className = `gate-dot ${gate.mode.toLowerCase()}`;
+  panel.classList.toggle("paused", gate.paused);
+  panel.classList.toggle("fail-next", gate.mode === "FAIL_NEXT");
+
+  if (gate.mode === "RUNNING") {
+    text.textContent = "运行中：每个动作都等待结果落盘后才返回成功";
+  } else if (gate.mode === "PAUSED") {
+    text.textContent = gate.pending_writes > 0
+      ? `已暂停：${gate.pending_writes} 次写盘正在闸门处等待（其他标签页仍可读旧状态）`
+      : "已暂停：下一次动作的写盘将在此挂起";
+  } else if (gate.mode === "FAIL_NEXT") {
+    text.textContent = "已设定：下一次写盘将模拟失败并整次回滚";
+  }
+
+  if (meta) {
+    metaEl.textContent =
+      `演练纪元 #${meta.epoch} · 已分配 Pod 编号 ${meta.pod_seq} · ` +
+      `上次成功落盘：${meta.saved_at || "—"}`;
+  }
+
+  // 按钮可用性：运行中只能暂停；暂停后可继续或制造失败
+  $("#btn-gate-pause").disabled = gate.mode !== "RUNNING" || busy;
+  $("#btn-gate-resume").disabled = gate.mode === "RUNNING";
+  $("#btn-gate-fail").disabled = gate.mode !== "PAUSED";
+
+  if (gate.mode !== lastGateMode) {
+    if (gate.mode === "PAUSED" && gate.pending_writes > 0) {
+      toast("写盘已挂起：可选择「继续写入」或「模拟写入失败」");
+    }
+    lastGateMode = gate.mode;
+  }
 }
 
 /* ---------------- 应用面板 ---------------- */
@@ -176,6 +234,7 @@ function render(state) {
   renderApps(state.apps);
   renderNodes(state.nodes, state.apps);
   renderLogs(state.logs);
+  renderGate(state.gate, state.meta);
   $("#conn-dot").classList.remove("off");
 }
 
@@ -190,8 +249,11 @@ document.addEventListener("click", async (ev) => {
 });
 
 $("#btn-reset").addEventListener("click", () => act("/api/reset", "复位"));
+$("#btn-gate-pause").addEventListener("click", () => gateAct("/api/gate/pause", "暂停写盘"));
+$("#btn-gate-resume").addEventListener("click", () => gateAct("/api/gate/resume", "继续写入"));
+$("#btn-gate-fail").addEventListener("click", () => gateAct("/api/gate/fail-next", "模拟失败"));
 
-/* 并发演示：两个按钮可几乎同时点击，后端加锁串行裁决，额度仍全局共享。 */
+/* 轮询：即使某个标签页的写盘在闸门处挂起，本请求也不受影响，仍能读到旧状态。 */
 async function poll() {
   try {
     const res = await fetch("/api/state");

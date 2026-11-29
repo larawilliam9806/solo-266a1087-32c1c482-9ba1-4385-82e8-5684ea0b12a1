@@ -29,12 +29,14 @@
 5. 节点上归属的旧副本全部 EXITED 后，节点才进入 MAINTAINABLE（可维护）。
 """
 
-import itertools
 import threading
 from collections import deque
 from datetime import datetime
 
 from .config import APPS, NODES
+
+# 落盘快照格式版本，反序列化时用于兼容性校验
+SNAPSHOT_VERSION = 1
 
 # Pod 状态
 READY = "READY"            # 就绪并计入有效就绪数
@@ -54,16 +56,68 @@ class DrainError(Exception):
 
 
 class DrainEngine:
+    """线程安全的排空调度引擎。
+
+    引擎自身只负责裁决；落盘、写盘闸门与事务回滚由 app.storage 负责。
+    引擎状态可通过 :meth:`to_dict` / :meth:`from_dict` 完整序列化，
+    :meth:`clone` 基于序列化往返生成隔离副本，供“先演算后提交”的事务使用。
+    """
+
     def __init__(self):
         self._lock = threading.RLock()
         self.reset()
+
+    # ------------------------------------------------------------------ #
+    # 序列化 / 克隆（落盘与事务回滚的基础）
+    # ------------------------------------------------------------------ #
+    def to_dict(self):
+        """完整状态转纯 JSON 数据（deque -> list）。"""
+        with self._lock:
+            return {
+                "version": SNAPSHOT_VERSION,
+                "epoch": self._epoch,
+                "pod_seq": self._pod_seq,
+                "pods": [dict(p) for p in self.pods.values()],
+                "nodes": [dict(n) for n in self.nodes.values()],
+                "waiting": {app_id: list(q) for app_id, q in self.waiting.items()},
+                "logs": list(self.logs),
+            }
+
+    @classmethod
+    def from_dict(cls, data):
+        """由落盘快照重建引擎（容器重启后恢复演练现场）。"""
+        if not isinstance(data, dict):
+            raise ValueError("快照格式错误：根节点不是对象")
+        if data.get("version") != SNAPSHOT_VERSION:
+            raise ValueError(
+                f"快照版本不兼容：期望 {SNAPSHOT_VERSION}，"
+                f"实际 {data.get('version')!r}"
+            )
+        engine = cls.__new__(cls)
+        engine._lock = threading.RLock()
+        engine._epoch = int(data["epoch"])
+        engine._pod_seq = int(data["pod_seq"])
+        engine.pods = {p["id"]: dict(p) for p in data["pods"]}
+        engine.nodes = {n["id"]: dict(n) for n in data["nodes"]}
+        engine.waiting = {
+            app_id: deque(ids) for app_id, ids in data["waiting"].items()
+        }
+        engine.logs = deque(data["logs"], maxlen=300)
+        return engine
+
+    def clone(self):
+        """深拷贝引擎（经 JSON 可序列化结构往返，与落盘格式严格一致）。"""
+        return type(self).from_dict(self.to_dict())
 
     # ------------------------------------------------------------------ #
     # 初始化 / 复位
     # ------------------------------------------------------------------ #
     def reset(self):
         with self._lock:
-            self._pod_seq = itertools.count(1)
+            # 下一个 Pod 编号；同一场演练（epoch）内所有编号只增不复用
+            self._pod_seq = 0
+            # 演练纪元：每次“复位演练”自增，重启进程不改变
+            self._epoch = getattr(self, "_epoch", 0) + 1
             self.pods = {}
             self.nodes = {}
             for node in NODES:
@@ -71,8 +125,7 @@ class DrainEngine:
             for app in APPS:
                 for node in NODES:
                     for _ in range(app["replicas_per_node"]):
-                        idx = next(self._pod_seq)
-                        pod_id = f"{app['id']}-{idx:02d}"
+                        pod_id = self._new_pod_id(app["id"])
                         self.pods[pod_id] = {
                             "id": pod_id,
                             "app_id": app["id"],
@@ -87,6 +140,16 @@ class DrainEngine:
             self._log("SYSTEM", f"演练环境已就绪：{len(NODES)} 台节点、"
                       f"{len(APPS)} 个应用，共 {len(self.pods)} 个 Pod")
             return self.snapshot()
+
+    def _new_pod_id(self, app_id):
+        """分配新编号：旧副本用两位序号，替代副本带 r 前缀。"""
+        self._pod_seq += 1
+        idx = self._pod_seq
+        return f"{app_id}-{idx:02d}"
+
+    def _new_replacement_id(self, app_id):
+        self._pod_seq += 1
+        return f"{app_id}-r{self._pod_seq:02d}"
 
     # ------------------------------------------------------------------ #
     # 内部工具
@@ -187,8 +250,7 @@ class DrainEngine:
         app_id = pod["app_id"]
         pod["state"] = EVICTING
         target = self._pick_target_node(app_id, pod["node_id"])
-        idx = next(self._pod_seq)
-        repl_id = f"{app_id}-r{idx:02d}"
+        repl_id = self._new_replacement_id(app_id)
         self.pods[repl_id] = {
             "id": repl_id,
             "app_id": app_id,
@@ -353,6 +415,11 @@ class DrainEngine:
                 "apps": apps_view,
                 "nodes": nodes_view,
                 "logs": list(self.logs),
+                "meta": {
+                    "epoch": self._epoch,
+                    "pod_seq": self._pod_seq,
+                    "pod_count": len(self.pods),
+                },
                 "constants": {
                     "states": {
                         "READY": READY, "EVICTING": EVICTING, "WAITING": WAITING,
